@@ -1,0 +1,14 @@
+{
+  "name": "HGData",
+  "owner": {
+    "name": "HG Insights",
+    "url": "https://github.com/HGData"
+  },
+  "plugins": [
+    {
+      "name": "hg-skills",
+      "source": "./",
+      "description": "HG Insights team skills for data analysis, Jira workflows, and product development"
+    }
+  ]
+}

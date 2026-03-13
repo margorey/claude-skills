@@ -1,0 +1,15 @@
+[project]
+name = "jira-issue-summary"
+version = "0.1.0"
+description = "Fetch Jira issue details (title, description, comments) from Jira Cloud URLs"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+]
+
+[project.scripts]
+fetch-jira-issue = "fetch_jira_issue:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

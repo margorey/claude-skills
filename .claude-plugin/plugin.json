@@ -1,0 +1,9 @@
+{
+  "name": "hg-skills",
+  "description": "HG Insights team skills for data analysis (ClickHouse, Databricks), Jira workflows, and product development",
+  "version": "1.1.0",
+  "author": {
+    "name": "HG Insights",
+    "url": "https://github.com/HGData"
+  }
+}

@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""
+HG Jira CLI - Safe wrapper around acli for Claude Code automation.
+
+Allowed operations:
+- create: Create tickets in approved projects only
+- view: View ticket details (read-only)
+
+Guardrails:
+- Only approved projects (CPF, MITB, etc.)
+- Only approved issue types per project
+- No destructive operations (delete, bulk updates)
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+
+
+def markdown_to_adf(text):
+    """Convert basic markdown to Atlassian Document Format (ADF)."""
+    content = []
+    lines = text.split('\n')
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+
+        # Heading - keep ## prefix for visual clarity (acli strips bold marks)
+        heading_match = re.match(r'^(#{1,6})\s+(.+)$', line)
+        if heading_match:
+            hashes = heading_match.group(1)
+            content.append({
+                "type": "paragraph",
+                "content": [{"type": "text", "text": f"{hashes} {heading_match.group(2)}"}]
+            })
+            i += 1
+            continue
+
+        # Bullet list (- item or * item)
+        if re.match(r'^[-*]\s+', line):
+            list_items = []
+            while i < len(lines) and re.match(r'^[-*]\s+', lines[i]):
+                item_text = re.sub(r'^[-*]\s+', '', lines[i])
+                list_items.append({
+                    "type": "listItem",
+                    "content": [{"type": "paragraph", "content": parse_inline(item_text)}]
+                })
+                i += 1
+            content.append({"type": "bulletList", "content": list_items})
+            continue
+
+        # Numbered list (1. item)
+        if re.match(r'^\d+\.\s+', line):
+            list_items = []
+            while i < len(lines) and re.match(r'^\d+\.\s+', lines[i]):
+                item_text = re.sub(r'^\d+\.\s+', '', lines[i])
+                list_items.append({
+                    "type": "listItem",
+                    "content": [{"type": "paragraph", "content": parse_inline(item_text)}]
+                })
+                i += 1
+            content.append({"type": "orderedList", "content": list_items})
+            continue
+
+        # Empty line - skip
+        if not line.strip():
+            i += 1
+            continue
+
+        # Regular paragraph
+        content.append({
+            "type": "paragraph",
+            "content": parse_inline(line)
+        })
+        i += 1
+
+    return {"type": "doc", "version": 1, "content": content}
+
+
+def parse_inline(text):
+    """Parse inline markdown (bold, italic, code) to ADF inline nodes."""
+    nodes = []
+    pattern = r'(\*\*(.+?)\*\*|__(.+?)__|`(.+?)`)'
+    last_end = 0
+
+    for match in re.finditer(pattern, text):
+        # Add text before match
+        if match.start() > last_end:
+            nodes.append({"type": "text", "text": text[last_end:match.start()]})
+
+        if match.group(2) or match.group(3):  # Bold
+            nodes.append({
+                "type": "text",
+                "text": match.group(2) or match.group(3),
+                "marks": [{"type": "strong"}]
+            })
+        elif match.group(4):  # Code
+            nodes.append({
+                "type": "text",
+                "text": match.group(4),
+                "marks": [{"type": "code"}]
+            })
+
+        last_end = match.end()
+
+    # Add remaining text
+    if last_end < len(text):
+        nodes.append({"type": "text", "text": text[last_end:]})
+
+    # If no inline formatting found, return simple text
+    if not nodes:
+        nodes = [{"type": "text", "text": text}]
+
+    return nodes
+
+# CPF Custom Field IDs and allowed values
+CPF_FIELDS = {
+    "account_type": {
+        "field_id": "customfield_14114",
+        "values": ["Customer", "MK Customer", "TR Customer", "Prospect", "TR Buyer", "HG/Internal"]
+    },
+    "feedback_type": {
+        "field_id": "customfield_14113",
+        "values": ["Data Accuracy", "Data Coverage", "Data Matching", "Bug", "New Feature",
+                   "Product Feedback", "Incident", "New Product Request", "Custom Spend",
+                   "Intent Topic", "Mentions Request", "Task"]
+    },
+    "impacted_area": {
+        "field_id": "customfield_13586",
+        "values": ["API", "Cloud Dynamics", "Company Match", "Data", "Hubspot Integration",
+                   "LinkedIn Integration", "Platform", "Platform Exports", "Platform - Sales Copilot",
+                   "Platform - Admin", "Platform - Data Studio", "Platform - Connectors",
+                   "Salesforce Integration", "TR Admin", "TR Buyer Site", "TR Data",
+                   "TR Vendor Portal", "Universe Deliveries (CW)", "Discovery", "HG Focus"]
+    }
+}
+
+# Approved projects and their configuration
+APPROVED_PROJECTS = {
+    "CPF": {
+        "name": "Customer Product Feedback",
+        "types": ["Task", "Story", "Bug", "Epic"],
+        "description": "For internal sales/CS product requests",
+        "required_fields": ["account_type", "feedback_type", "impacted_area"],
+        "custom_fields": CPF_FIELDS
+    },
+    "MITB": {
+        "name": "MITB",
+        "types": ["Task", "Epic", "Subtask"],
+        "description": "For bugs and operational issues",
+        "required_fields": [],
+        "custom_fields": {}
+    },
+}
+
+def create_ticket(args):
+    """Create a Jira ticket in an approved project."""
+    project = args.project.upper()
+
+    # Validate project
+    if project not in APPROVED_PROJECTS:
+        print(f"Error: Project '{project}' not in approved list.")
+        print(f"Approved projects: {', '.join(APPROVED_PROJECTS.keys())}")
+        sys.exit(1)
+
+    project_config = APPROVED_PROJECTS[project]
+
+    # Validate issue type
+    if args.type not in project_config["types"]:
+        print(f"Error: Issue type '{args.type}' not allowed for {project}.")
+        print(f"Allowed types: {', '.join(project_config['types'])}")
+        sys.exit(1)
+
+    # Check required fields for this project
+    if project == "CPF":
+        missing = []
+        if not args.account_type:
+            missing.append("--account-type")
+        if not args.feedback_type:
+            missing.append("--feedback-type")
+        if not args.impacted_area:
+            missing.append("--impacted-area")
+
+        if missing:
+            print(f"Error: CPF requires: {', '.join(missing)}")
+            print("\nAllowed values:")
+            print(f"  --account-type: {', '.join(CPF_FIELDS['account_type']['values'])}")
+            print(f"  --feedback-type: {', '.join(CPF_FIELDS['feedback_type']['values'])}")
+            print(f"  --impacted-area: {', '.join(CPF_FIELDS['impacted_area']['values'])}")
+            sys.exit(1)
+
+        # Validate field values
+        if args.account_type not in CPF_FIELDS["account_type"]["values"]:
+            print(f"Error: Invalid account_type '{args.account_type}'")
+            print(f"Allowed: {', '.join(CPF_FIELDS['account_type']['values'])}")
+            sys.exit(1)
+        if args.feedback_type not in CPF_FIELDS["feedback_type"]["values"]:
+            print(f"Error: Invalid feedback_type '{args.feedback_type}'")
+            print(f"Allowed: {', '.join(CPF_FIELDS['feedback_type']['values'])}")
+            sys.exit(1)
+        if args.impacted_area not in CPF_FIELDS["impacted_area"]["values"]:
+            print(f"Error: Invalid impacted_area '{args.impacted_area}'")
+            print(f"Allowed: {', '.join(CPF_FIELDS['impacted_area']['values'])}")
+            sys.exit(1)
+
+    # Log the operation
+    print(f"[{datetime.now().isoformat()}] Creating {args.type} in {project}")
+    print(f"Summary: {args.summary}")
+
+    # Build JSON for projects with custom fields
+    if project == "CPF":
+        ticket_json = {
+            "projectKey": project,
+            "type": args.type,
+            "summary": args.summary,
+            "additionalAttributes": {
+                CPF_FIELDS["account_type"]["field_id"]: {"value": args.account_type},
+                CPF_FIELDS["feedback_type"]["field_id"]: {"value": args.feedback_type},
+                CPF_FIELDS["impacted_area"]["field_id"]: {"value": args.impacted_area},
+            }
+        }
+
+        if args.description:
+            # Convert markdown to ADF
+            ticket_json["description"] = markdown_to_adf(args.description)
+
+        if args.assignee:
+            ticket_json["assignee"] = args.assignee
+
+        # Write JSON to temp file and use --from-json
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+            json.dump(ticket_json, f)
+            json_path = f.name
+
+        cmd = ["acli", "jira", "workitem", "create", "--from-json", json_path]
+    else:
+        # Simple projects without custom fields
+        cmd = [
+            "acli", "jira", "workitem", "create",
+            "--project", project,
+            "--type", args.type,
+            "--summary", args.summary,
+        ]
+        if args.description:
+            cmd.extend(["--description", args.description])
+        if args.assignee:
+            cmd.extend(["--assignee", args.assignee])
+
+    # Execute
+    result = subprocess.run(cmd, capture_output=True, text=True)
+
+    if result.returncode == 0:
+        print(result.stdout)
+    else:
+        print(f"Error: {result.stderr}")
+        sys.exit(1)
+
+def update_ticket(args):
+    """Update an existing Jira ticket."""
+    # Build edit command
+    cmd = ["acli", "jira", "workitem", "edit", "--key", args.key]
+
+    if args.summary:
+        cmd.extend(["--summary", args.summary])
+
+    if args.description:
+        # Convert markdown to ADF and write to temp file
+        adf = markdown_to_adf(args.description)
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+            json.dump(adf, f)
+            desc_path = f.name
+        cmd.extend(["--description-file", desc_path])
+
+    print(f"[{datetime.now().isoformat()}] Updating {args.key}")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+
+    if result.returncode == 0:
+        print(f"✓ Updated: https://hgdata.atlassian.net/browse/{args.key}")
+        print(result.stdout)
+    else:
+        print(f"Error: {result.stderr}")
+        sys.exit(1)
+
+
+def view_ticket(args):
+    """View a Jira ticket (read-only)."""
+    cmd = ["acli", "jira", "workitem", "view", args.key]
+    if args.json:
+        cmd.append("--json")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    print(result.stdout if result.returncode == 0 else result.stderr)
+
+def list_projects(args):
+    """List approved projects and their allowed types."""
+    print("Approved Projects for Claude Code:\n")
+    for key, info in APPROVED_PROJECTS.items():
+        print(f"  {key}: {info['name']}")
+        print(f"    Types: {', '.join(info['types'])}")
+        print(f"    Use: {info['description']}")
+        if info.get("required_fields"):
+            print(f"    Required: {', '.join(info['required_fields'])}")
+        print()
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="HG Jira CLI - Safe wrapper for Claude Code automation"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # Create command
+    create_parser = subparsers.add_parser("create", help="Create a ticket")
+    create_parser.add_argument("-p", "--project", required=True, help="Project key (e.g., CPF, MITB)")
+    create_parser.add_argument("-t", "--type", required=True, help="Issue type (e.g., Task, Epic)")
+    create_parser.add_argument("-s", "--summary", required=True, help="Ticket summary/title")
+    create_parser.add_argument("-d", "--description", help="Ticket description")
+    create_parser.add_argument("-a", "--assignee", help="Assignee email")
+
+    # CPF-specific fields
+    create_parser.add_argument("--account-type", help="CPF: Account Type")
+    create_parser.add_argument("--feedback-type", help="CPF: Feedback Type")
+    create_parser.add_argument("--impacted-area", help="CPF: Impacted Area")
+    create_parser.set_defaults(func=create_ticket)
+
+    # Update command
+    update_parser = subparsers.add_parser("update", help="Update an existing ticket")
+    update_parser.add_argument("key", help="Ticket key (e.g., CPF-123)")
+    update_parser.add_argument("-s", "--summary", help="New summary/title")
+    update_parser.add_argument("-d", "--description", help="New description (markdown supported)")
+    update_parser.set_defaults(func=update_ticket)
+
+    # View command
+    view_parser = subparsers.add_parser("view", help="View a ticket")
+    view_parser.add_argument("key", help="Ticket key (e.g., CPF-123)")
+    view_parser.add_argument("--json", action="store_true", help="Output as JSON")
+    view_parser.set_defaults(func=view_ticket)
+
+    # List projects command
+    list_parser = subparsers.add_parser("projects", help="List approved projects")
+    list_parser.set_defaults(func=list_projects)
+
+    args = parser.parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()
